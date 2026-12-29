@@ -4,10 +4,25 @@ declare(strict_types=1);
 
 class DABEsyBox extends IPSModule
 {
-    private const API_BASE      = 'https://dconnect.dabpumps.com';
-    private const AUTH_URL      = self::API_BASE . '/auth/token?isDabLive=1';
-    private const USER_AGENT    = 'python-requests/2.20.0';
+    // Login (Keycloak SSO) und Daten-API der H2D-App
+    private const SSO_BASE      = 'https://dabsso.dabpumps.com';
+    private const SSO_PATH      = '/auth/realms/dwt-group/protocol/openid-connect';
+    private const API_BASE      = 'https://api.eu.dabcs.it';
+    private const CLIENT_ID     = 'h2d-mobile';
+    private const REDIRECT_URI  = 'dabiopapp://Welcome';
+    private const APP_AUTH      = 'vwLbTh3HKJdjHRHzdEHen43PyffAc9gK'; // fixe App-Kennung, kein Benutzergeheimnis
+    private const USER_AGENT    = 'DabIopApp/1.8.6';
+
+    // Wartezeit nach abgelehntem Login, damit DAB das Konto nicht sperrt
+    private const LOGIN_DELAY_MIN = 600;
+    private const LOGIN_DELAY_INC = 300;
+    private const LOGIN_DELAY_MAX = 1800;
+
     private const ONLINE_TIMEOUT = 300; // Sekunden ohne Update bis "offline"
+
+    // Grund des letzten Fehlschlags (nur innerhalb eines Aufrufs): Statuscode + Text
+    private $failCode = 0;
+    private $failText = '';
 
     public function Create()
     {
@@ -30,6 +45,12 @@ class DABEsyBox extends IPSModule
         // Token-Cache (Attribute überleben Neustart)
         $this->RegisterAttributeString('AccessToken', '');
         $this->RegisterAttributeInteger('TokenExpiry', 0);
+        $this->RegisterAttributeString('RefreshToken', '');
+        $this->RegisterAttributeInteger('LoginRetryAt', 0);
+        $this->RegisterAttributeInteger('LoginRetryCount', 0);
+        $this->RegisterAttributeString('DeviceID', '');
+        $this->RegisterAttributeString('CachedInstallation', '');
+        $this->RegisterAttributeInteger('LastSuccess', 0);
 
         // Variablenprofile
         $this->RegisterProfiles();
@@ -41,6 +62,12 @@ class DABEsyBox extends IPSModule
     public function ApplyChanges()
     {
         parent::ApplyChanges();
+
+        // Zugangsdaten könnten geändert sein: Sitzung und Wartezeit verwerfen
+        $this->ClearSession();
+        $this->WriteAttributeInteger('LoginRetryAt', 0);
+        $this->WriteAttributeInteger('LoginRetryCount', 0);
+        $this->WriteAttributeString('CachedInstallation', '');
 
         $username = $this->ReadPropertyString('Username');
         $password = $this->ReadPropertyString('Password');
@@ -63,25 +90,15 @@ class DABEsyBox extends IPSModule
     public function Update()
     {
         $token = $this->GetToken();
-        if ($token === false) {
-            $this->SetStatus(201); // Login fehlgeschlagen
-            return;
-        }
-
-        $serial = $this->ResolveSerial($token);
-        if ($serial === false) {
-            $this->SetStatus(202); // Kein Gerät gefunden
-            return;
-        }
-
-        $status = $this->ApiGet("/dumstate/{$serial}", $token);
-        if ($status === false) {
-            $this->SetStatus(203); // Status-Abruf fehlgeschlagen
+        $dum = $token === false ? false : $this->FindDevice($token);
+        if ($dum === false) {
+            $this->HandleFailure();
             return;
         }
 
         $this->SetStatus(102);
-        $this->ProcessStatus($status);
+        $this->WriteAttributeInteger('LastSuccess', time());
+        $this->ProcessStatus($dum);
     }
 
     /**
@@ -91,13 +108,15 @@ class DABEsyBox extends IPSModule
     {
         $token = $this->GetToken(true);
         if ($token === false) {
-            echo $this->Translate('Login failed. Please check username and password.');
+            echo $this->Translate($this->failText);
             return;
         }
 
-        $installations = $this->ApiGet('/api/v1/installation', $token);
-        $list = $installations['values'] ?? $installations['rows'] ?? $installations['installations'] ?? [];
-
+        $list = $this->GetInstallations($token);
+        if ($list === false) {
+            echo $this->Translate($this->failText);
+            return;
+        }
         if (count($list) === 0) {
             echo $this->Translate('Login successful, but no installations found.');
             return;
@@ -107,9 +126,9 @@ class DABEsyBox extends IPSModule
         $msg .= $this->Translate('Found installations:') . "\n";
         foreach ($list as $inst) {
             $iid  = $inst['installation_id'] ?? '?';
-            $name = $inst['name'] ?? $inst['description'] ?? $this->Translate('Unnamed');
+            $name = ($inst['name'] ?? '') ?: (($inst['description'] ?? '') ?: $this->Translate('Unnamed'));
             $msg .= "  • {$name} ({$iid})\n";
-            $devices = $this->ApiGet("/api/v1/installation/{$iid}", $token);
+            $devices = $this->ApiRequest('GET', '/mobile/v1/installations/' . rawurlencode($iid) . '/dums', $token);
             foreach (($devices['dums'] ?? []) as $dev) {
                 $dn = $dev['name'] ?? $dev['ProductName'] ?? 'Device';
                 $sn = $dev['serial'] ?? '?';
@@ -127,17 +146,17 @@ class DABEsyBox extends IPSModule
     {
         $token = $this->GetToken();
         if ($token === false) {
-            echo $this->Translate('Login failed. Please check username and password.');
+            echo $this->Translate($this->failText);
             return;
         }
 
-        $cfg = $this->ResolveConfig($token);
-        if ($cfg === false) {
+        $dum = $this->FindDevice($token, true);
+        if ($dum === false) {
             echo $this->Translate('Could not load device configuration.');
             return;
         }
 
-        $params = $cfg['metadata']['params'] ?? $cfg['params'] ?? [];
+        $params = $dum['_params'];
         if (count($params) === 0) {
             echo $this->Translate('No parameters found in configuration.');
             return;
@@ -202,29 +221,34 @@ class DABEsyBox extends IPSModule
             return false;
         }
 
-        $serial = $this->ResolveSerial($token);
-        if ($serial === false) {
-            $this->SendDebug('SetParameter', 'Kein Gerät gefunden', 0);
+        $dum = $this->FindDevice($token, true);
+        if ($dum === false) {
+            $this->SendDebug('SetParameter', $this->failText, 0);
+            return false;
+        }
+        // Ohne Metadaten ist die Skalierung unbekannt - dann lieber nichts schreiben
+        if (count($dum['_params']) === 0) {
+            $this->SendDebug('SetParameter', 'Keine Geräte-Metadaten, Schreiben abgebrochen', 0);
             return false;
         }
 
         // Wert anhand der Metadaten codieren
-        $code = $this->EncodeValue($token, $Key, $Value);
+        $code = $this->EncodeValue($dum['_params'], $Key, $Value);
 
-        $body = json_encode(['key' => $Key, 'value' => (string) $code]);
-        $response = $this->HttpRequest('POST', self::API_BASE . "/dum/{$serial}", $body, [
-            'Authorization: Bearer ' . $token,
-            'Content-Type: application/json',
-        ]);
-
+        $path = '/mobile/v1/dums/' . rawurlencode($dum['serial']) . '/setparam?skipLogging=false';
+        $response = $this->ApiRequest('POST', $path, $token, ['key' => $Key, 'value' => $code]);
         if ($response === false) {
-            $this->SendDebug('SetParameter', "Schreiben von {$Key}={$Value} (code {$code}) fehlgeschlagen", 0);
+            $this->SendDebug('SetParameter', "Schreiben von {$Key} (code {$code}) fehlgeschlagen", 0);
             return false;
         }
+        $this->SendDebug('SetParameter', "{$Key} (code {$code}) gesetzt", 0);
 
-        $this->SendDebug('SetParameter', "{$Key} = {$Value} (code {$code}) gesetzt", 0);
-        // Direkt danach aktualisieren, damit die Variable den neuen Wert zeigt
-        $this->Update();
+        // Neuen Wert sofort anzeigen; die Cloud liefert ihn erst verzögert zurück.
+        // Der nächste zyklische Abruf bestätigt oder korrigiert ihn.
+        $def = $this->GetVariableMap()[$Key] ?? null;
+        if ($def !== null) {
+            $this->SetValueSafe($Key, $this->ConvertValue($code, $def[1], $def[3]));
+        }
         return true;
     }
 
@@ -241,8 +265,8 @@ class DABEsyBox extends IPSModule
             if (!$ok) {
                 $this->SendDebug('RequestAction', "Schreiben von {$Ident} fehlgeschlagen", 0);
             }
-            // Bei Erfolg hat SetParameter bereits Update() aufgerufen und die
-            // Variable aktualisiert. Bei Misserfolg bleibt der alte Wert stehen.
+            // Bei Erfolg hat SetParameter die Variable bereits aktualisiert.
+            // Bei Misserfolg bleibt der alte Wert stehen.
             return;
         }
 
@@ -271,40 +295,199 @@ class DABEsyBox extends IPSModule
 
     private function GetToken(bool $forceNew = false)
     {
+        // Timer, Visualisierung und Skripte können gleichzeitig kommen
+        $lock = 'DABEsy_Login_' . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, 60000)) {
+            return $this->Fail(204, 'DAB login service not reachable');
+        }
+        try {
+            return $this->GetTokenLocked($forceNew);
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function GetTokenLocked(bool $forceNew)
+    {
         if (!$forceNew) {
             $cached = $this->ReadAttributeString('AccessToken');
-            $expiry = $this->ReadAttributeInteger('TokenExpiry');
-            if ($cached !== '' && $expiry > time() + 30) {
+            if ($cached !== '' && $this->ReadAttributeInteger('TokenExpiry') > time() + 30) {
                 return $cached;
+            }
+
+            // Abgelaufen: mit Refresh-Token erneuern, ohne Passwort-Login
+            $refresh = $this->ReadAttributeString('RefreshToken');
+            if ($refresh !== '') {
+                $rsp = $this->SsoRequest('POST', self::SSO_BASE . self::SSO_PATH . '/token', [
+                    'grant_type'    => 'refresh_token',
+                    'refresh_token' => $refresh,
+                    'client_id'     => self::CLIENT_ID,
+                ]);
+                if ($rsp['code'] === 200) {
+                    $token = $this->StoreTokens($rsp['body']);
+                    if ($token !== false) {
+                        return $token;
+                    }
+                } elseif ($rsp['code'] !== 400 && $rsp['code'] !== 401) {
+                    // Netz-/Serverproblem: Refresh-Token behalten, später erneut
+                    return $this->Fail(204, 'DAB login service not reachable');
+                }
+                $this->ClearSession();
+            }
+
+            $wait = $this->ReadAttributeInteger('LoginRetryAt') - time();
+            if ($wait > 0) {
+                $this->SendDebug('Login', "Nächster Versuch in {$wait} s", 0);
+                return $this->Fail(0, 'Login paused after failed attempt');
             }
         }
 
+        return $this->Login();
+    }
+
+    /**
+     * Anmeldung wie die H2D-App: OpenID Connect mit PKCE über das DAB-SSO.
+     */
+    private function Login()
+    {
         $username = $this->ReadPropertyString('Username');
         $password = $this->ReadPropertyString('Password');
         if ($username === '' || $password === '') {
-            return false;
+            return $this->Fail(104, 'Inactive - please enter email and password');
         }
 
-        $body = http_build_query(['username' => $username, 'password' => $password]);
-        $response = $this->HttpRequest('POST', self::AUTH_URL, $body, [
-            'Content-Type: application/x-www-form-urlencoded',
-        ]);
-        if ($response === false) {
-            return false;
+        $state     = $this->Base64UrlEncode(random_bytes(16));
+        $verifier  = $this->Base64UrlEncode(random_bytes(64));
+        $challenge = $this->Base64UrlEncode(hash('sha256', $verifier, true));
+
+        // Schritt 1: Login-Seite holen (Cookies bleiben im curl-Handle)
+        $ch = curl_init();
+        $page = $this->SsoRequest('GET', self::SSO_BASE . self::SSO_PATH . '/auth?' . http_build_query([
+            'client_id'             => self::CLIENT_ID,
+            'response_type'         => 'code',
+            'state'                 => $state,
+            'scope'                 => 'openid profile email phone',
+            'code_challenge'        => $challenge,
+            'code_challenge_method' => 'S256',
+            'redirect_uri'          => self::REDIRECT_URI,
+        ]), null, $ch);
+        if ($page['code'] !== 200) {
+            return $this->Fail(204, 'DAB login service not reachable');
         }
 
-        $data = json_decode($response, true);
-        $token = $data['access_token'] ?? false;
+        // Das Passwort geht ausschließlich an den DAB-SSO-Server
+        $action = $this->ParseLoginAction($page['body']);
+        if (strpos($action, self::SSO_BASE . '/') !== 0) {
+            return $this->Fail(204, 'DAB login page has changed - module update required');
+        }
+
+        // Schritt 2: Zugangsdaten senden. Wartezeit vorab setzen, Erfolg löscht sie.
+        $count = $this->ReadAttributeInteger('LoginRetryCount');
+        $delay = min(self::LOGIN_DELAY_MIN + $count * self::LOGIN_DELAY_INC, self::LOGIN_DELAY_MAX);
+        $this->WriteAttributeInteger('LoginRetryAt', time() + $delay);
+        $this->WriteAttributeInteger('LoginRetryCount', $count + 1);
+
+        $auth = $this->SsoRequest('POST', $action, ['username' => $username, 'password' => $password], $ch);
+        if (strpos($auth['location'], self::REDIRECT_URI) !== 0) {
+            $pageId = preg_match('/"pageId"\s*:\s*"([^"]+)"/', $auth['body'], $m) ? $m[1] : '';
+            $this->SendDebug('Login', "Abgelehnt: HTTP {$auth['code']}, Seite '{$pageId}'", 0);
+            if ($pageId === 'login.ftl') {
+                return $this->Fail(201, 'Login failed. Please check username and password.');
+            }
+            if ($auth['code'] === 0 || $auth['code'] >= 500) {
+                return $this->Fail(204, 'DAB login service not reachable');
+            }
+            return $this->Fail(204, 'DAB requires an action - please log in once in the H2D app');
+        }
+
+        parse_str((string) parse_url($auth['location'], PHP_URL_QUERY), $query);
+        if (($query['code'] ?? '') === '' || !hash_equals($state, (string) ($query['state'] ?? ''))) {
+            return $this->Fail(204, 'DAB login page has changed - module update required');
+        }
+
+        // Schritt 3: Code gegen Tokens tauschen
+        $rsp = $this->SsoRequest('POST', self::SSO_BASE . self::SSO_PATH . '/token', [
+            'grant_type'    => 'authorization_code',
+            'code'          => $query['code'],
+            'code_verifier' => $verifier,
+            'client_id'     => self::CLIENT_ID,
+            'redirect_uri'  => self::REDIRECT_URI,
+        ], $ch);
+        $token = $rsp['code'] === 200 ? $this->StoreTokens($rsp['body']) : false;
         if ($token === false) {
+            return $this->Fail(204, 'DAB login service not reachable');
+        }
+
+        $this->WriteAttributeInteger('LoginRetryAt', 0);
+        $this->WriteAttributeInteger('LoginRetryCount', 0);
+        return $token;
+    }
+
+    /**
+     * Liest die Ziel-URL des Login-Formulars. Seit Nov. 2026 steht sie im
+     * JavaScript-Objekt kcContext, davor im <form action="...">.
+     */
+    private function ParseLoginAction(string $html): string
+    {
+        if (!preg_match('/"loginAction"\s*:\s*"((?:[^"\\\\]|\\\\.)*)"/', $html, $m)
+            && !preg_match('/<form[^>]*\saction\s?=\s?"(.*?)"/s', $html, $m)) {
+            return '';
+        }
+        return html_entity_decode(str_replace('\\/', '/', $m[1]), ENT_QUOTES);
+    }
+
+    private function StoreTokens(string $json)
+    {
+        $data  = json_decode($json, true);
+        $token = $data['access_token'] ?? '';
+        if (!is_string($token) || $token === '') {
             return false;
         }
 
-        // Gültigkeit: aus JWT lesen, sonst 5 Minuten annehmen
-        $expiry = $this->ParseJwtExpiry($token) ?: (time() + 300);
+        $expiresIn = intval($data['expires_in'] ?? 0);
+        $expiry = $expiresIn > 0 ? time() + $expiresIn : ($this->ParseJwtExpiry($token) ?: time() + 300);
         $this->WriteAttributeString('AccessToken', $token);
         $this->WriteAttributeInteger('TokenExpiry', $expiry);
-
+        $this->WriteAttributeString('RefreshToken', (string) ($data['refresh_token'] ?? ''));
         return $token;
+    }
+
+    private function ClearSession()
+    {
+        $this->WriteAttributeString('AccessToken', '');
+        $this->WriteAttributeInteger('TokenExpiry', 0);
+        $this->WriteAttributeString('RefreshToken', '');
+    }
+
+    // ========================================================
+    // FEHLERBEHANDLUNG
+    // ========================================================
+
+    private function Fail(int $code, string $text): bool
+    {
+        $this->failCode = $code;
+        $this->failText = $text;
+        $this->SendDebug('Fehler', $text, 0);
+        return false;
+    }
+
+    private function HandleFailure()
+    {
+        // Code 0 = Login pausiert: bisherigen Fehlerstatus stehen lassen
+        if ($this->failCode !== 0 && $this->GetStatus() !== $this->failCode) {
+            $this->SetStatus($this->failCode);
+            $this->LogMessage($this->Translate($this->failText), KL_WARNING);
+        }
+
+        // Ohne frische Daten darf "Online" nicht auf An stehen bleiben
+        if (time() - $this->ReadAttributeInteger('LastSuccess') > self::ONLINE_TIMEOUT) {
+            $this->SetValueSafe('Online', false);
+        }
+    }
+
+    private function Base64UrlEncode(string $data): string
+    {
+        return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
     }
 
     private function ParseJwtExpiry(string $jwt): int
@@ -330,86 +513,70 @@ class DABEsyBox extends IPSModule
     // GERÄTE-AUFLÖSUNG
     // ========================================================
 
-    private function ResolveSerial(string $token)
+    /**
+     * Liste der Installationen oder false bei API-Fehler.
+     */
+    private function GetInstallations(string $token)
     {
-        // Fest konfiguriert?
-        $serial = $this->ReadPropertyString('Serial');
-        if ($serial !== '') {
-            return $serial;
-        }
-
-        // Erste Installation, erstes Gerät automatisch wählen
-        $installId = $this->ReadPropertyString('InstallationID');
-        if ($installId === '') {
-            $installations = $this->ApiGet('/api/v1/installation', $token);
-            $list = $installations['values'] ?? $installations['rows'] ?? $installations['installations'] ?? [];
-            if (count($list) === 0) {
-                return false;
-            }
-            $installId = $list[0]['installation_id'] ?? '';
-            if ($installId === '') {
-                return false;
-            }
-        }
-
-        $devices = $this->ApiGet("/api/v1/installation/{$installId}", $token);
-        $dums = $devices['dums'] ?? [];
-        if (count($dums) === 0) {
+        $data = $this->ApiRequest('GET', '/mobile/v1/installations', $token);
+        if ($data === false) {
             return false;
         }
-        return $dums[0]['serial'] ?? false;
+        return $data['installations'] ?? $data['values'] ?? $data['rows'] ?? [];
     }
 
     /**
-     * Lädt die Parameter-Metadaten (Konfiguration) des Geräts.
+     * Sucht das konfigurierte (sonst das erste) Gerät. Der Datensatz enthält
+     * bereits den Status; mit $withConfig zusätzlich '_params' (Metadaten).
      */
-    private function ResolveConfig(string $token)
+    private function FindDevice(string $token, bool $withConfig = false)
     {
-        // Installation bestimmen
-        $installId = $this->ReadPropertyString('InstallationID');
-        if ($installId === '') {
-            $installations = $this->ApiGet('/api/v1/installation', $token);
-            $list = $installations['values'] ?? $installations['rows'] ?? $installations['installations'] ?? [];
-            if (count($list) === 0) {
+        $serial = $this->ReadPropertyString('Serial');
+        $fixed  = $this->ReadPropertyString('InstallationID');
+        $cached = $this->ReadAttributeString('CachedInstallation');
+
+        if ($fixed !== '') {
+            $ids = [$fixed];
+        } elseif ($cached !== '') {
+            $ids = [$cached];
+        } else {
+            $list = $this->GetInstallations($token);
+            if ($list === false) {
                 return false;
             }
-            $installId = $list[0]['installation_id'] ?? '';
-        }
-        if ($installId === '') {
-            return false;
+            $ids = array_filter(array_column($list, 'installation_id'));
         }
 
-        // configuration_id des (ersten/gewählten) Geräts ermitteln
-        $devices = $this->ApiGet("/api/v1/installation/{$installId}", $token);
-        $dums = $devices['dums'] ?? [];
-        if (count($dums) === 0) {
-            return false;
-        }
-
-        $serial = $this->ReadPropertyString('Serial');
-        $configId = '';
-        foreach ($dums as $dum) {
-            if ($serial === '' || ($dum['serial'] ?? '') === $serial) {
-                $configId = $dum['configuration_id'] ?? '';
-                break;
+        foreach ($ids as $id) {
+            $path = '/mobile/v1/installations/' . rawurlencode($id) . '/dums' . ($withConfig ? '?include_configuration=true' : '');
+            $data = $this->ApiRequest('GET', $path, $token);
+            if ($data === false) {
+                $this->WriteAttributeString('CachedInstallation', '');
+                return false;
+            }
+            foreach (($data['dums'] ?? []) as $dum) {
+                if (($dum['serial'] ?? '') === '' || ($serial !== '' && $dum['serial'] !== $serial)) {
+                    continue;
+                }
+                if ($withConfig) {
+                    $cfg = $data['configurations'][$dum['configuration_id'] ?? ''] ?? [];
+                    $dum['_params'] = $cfg['metadata']['params'] ?? $cfg['params'] ?? [];
+                }
+                $this->WriteAttributeString('CachedInstallation', $id);
+                return $dum;
             }
         }
-        if ($configId === '') {
-            return false;
-        }
 
-        return $this->ApiGet("/api/v1/configuration/{$configId}", $token);
+        $this->WriteAttributeString('CachedInstallation', '');
+        return $this->Fail(202, 'No device found in account');
     }
 
     /**
      * Codiert einen realen Wert in den von der API erwarteten Code,
      * basierend auf Typ und weight aus den Metadaten.
      */
-    private function EncodeValue(string $token, string $key, $value)
+    private function EncodeValue(array $params, string $key, $value): string
     {
-        $cfg = $this->ResolveConfig($token);
-        $params = $cfg['metadata']['params'] ?? $cfg['params'] ?? [];
-
         foreach ($params as $p) {
             if (($p['name'] ?? '') !== $key) {
                 continue;
@@ -454,16 +621,23 @@ class DABEsyBox extends IPSModule
 
     private function ProcessStatus(array $status)
     {
-        // Online-Status anhand des Zeitstempels
-        $online = false;
-        if (isset($status['statusts'])) {
-            $online = (time() - strtotime($status['statusts'])) < self::ONLINE_TIMEOUT;
+        // Zeitstempel kommt als ISO-Text oder als Unix-Zeit in Millisekunden
+        $ts = $status['statusts'] ?? '';
+        if (is_int($ts) || is_float($ts)) {
+            $ts = gmdate('Y-m-d\TH:i:s\Z', intval($ts / 1000));
+        }
+
+        // Online-Angabe der Cloud, sonst anhand des Zeitstempels
+        if (is_bool($status['online'] ?? null)) {
+            $online = $status['online'];
+        } else {
+            $online = $ts !== '' && (time() - strtotime($ts)) < self::ONLINE_TIMEOUT;
         }
         $this->MaintainVariable('Online', $this->Translate('Online'), VARIABLETYPE_BOOLEAN, '~Switch', 1, true);
         $this->SetValueSafe('Online', $online);
 
         $this->MaintainVariable('LastUpdate', $this->Translate('Last Update'), VARIABLETYPE_STRING, '', 2, true);
-        $this->SetValueSafe('LastUpdate', $status['statusts'] ?? '');
+        $this->SetValueSafe('LastUpdate', $ts);
 
         // Statuswerte parsen
         $values = $status['status'] ?? '{}';
@@ -527,53 +701,89 @@ class DABEsyBox extends IPSModule
     // HTTP / API
     // ========================================================
 
-    private function ApiGet(string $path, string $token)
+    /**
+     * Aufruf der Daten-API. Liefert das decodierte JSON oder false.
+     */
+    private function ApiRequest(string $method, string $path, string $token, ?array $json = null)
     {
-        $response = $this->HttpRequest('GET', self::API_BASE . $path, null, [
-            'Authorization: Bearer ' . $token,
-        ]);
-        if ($response === false) {
-            return false;
+        $device = $this->ReadAttributeString('DeviceID');
+        if ($device === '') {
+            $device = bin2hex(random_bytes(8));
+            $this->WriteAttributeString('DeviceID', $device);
         }
-        return json_decode($response, true);
+
+        $headers = [
+            'Authorization: Bearer ' . $token,
+            'x-dabcs-auth: ' . self::APP_AUTH,
+            'x-dabcs-device: ' . $device,
+        ];
+        $body = null;
+        if ($json !== null) {
+            $headers[] = 'Content-Type: application/json';
+            $body = json_encode($json);
+        }
+
+        $rsp  = $this->HttpRequest(curl_init(), $method, self::API_BASE . $path, $body, $headers);
+        $data = json_decode($rsp['body'], true);
+        $res  = $data['res'] ?? 'OK';
+        $denied = in_array(strtoupper((string) ($data['code'] ?? '')), ['FORBIDDEN', 'WRONGCREDENTIAL'], true);
+
+        if ($rsp['code'] === 401 || ($res === 'ERROR' && $denied)) {
+            // Nur das Access-Token verwerfen; der nächste Lauf erneuert es
+            $this->WriteAttributeString('AccessToken', '');
+        }
+        if ($rsp['code'] < 200 || $rsp['code'] >= 300 || !in_array($res, ['OK', 'SCHEDULED'], true)
+            || ($method === 'GET' && !is_array($data))) {
+            return $this->Fail(203, 'Failed to fetch device status');
+        }
+        return is_array($data) ? $data : [];
     }
 
-    private function HttpRequest(string $method, string $url, ?string $body, array $headers)
+    private function SsoRequest(string $method, string $url, ?array $form, $ch = null): array
     {
-        $ch = curl_init();
-        curl_setopt_array($ch, [
+        $headers = $form === null ? [] : ['Content-Type: application/x-www-form-urlencoded'];
+        return $this->HttpRequest($ch ?? curl_init(), $method, $url, $form === null ? null : http_build_query($form), $headers);
+    }
+
+    /**
+     * Folgt Weiterleitungen bewusst nicht: Der Login endet auf einer App-URL.
+     */
+    private function HttpRequest($ch, string $method, string $url, ?string $body, array $headers): array
+    {
+        $location = '';
+        $options = [
             CURLOPT_URL            => $url,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_TIMEOUT        => 20,
-            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_COOKIEFILE     => '', // Cookies im Handle merken
+            CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$location) {
+                if (stripos($line, 'Location:') === 0) {
+                    $location = trim(substr($line, 9));
+                }
+                return strlen($line);
+            },
             CURLOPT_HTTPHEADER     => array_merge([
                 'User-Agent: ' . self::USER_AGENT,
                 'Cache-Control: no-store, no-cache, max-age=0',
-                'Connection: close',
             ], $headers),
-        ]);
+        ];
         if ($method === 'POST') {
-            curl_setopt($ch, CURLOPT_POST, true);
-            if ($body !== null) {
-                curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-            }
+            $options[CURLOPT_POST] = true;
+            $options[CURLOPT_POSTFIELDS] = $body ?? '';
+        } else {
+            $options[CURLOPT_HTTPGET] = true;
         }
-        $response = curl_exec($ch);
-        $code     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error    = curl_error($ch);
-        curl_close($ch);
+        curl_setopt_array($ch, $options);
 
+        $response = curl_exec($ch);
+        $code     = intval(curl_getinfo($ch, CURLINFO_HTTP_CODE));
         if ($response === false || $code >= 400) {
-            // Bei 401 Token verwerfen, damit beim nächsten Lauf neu eingeloggt wird
-            if ($code === 401) {
-                $this->WriteAttributeString('AccessToken', '');
-                $this->WriteAttributeInteger('TokenExpiry', 0);
-            }
-            $this->SendDebug('HTTP Error', "HTTP {$code} bei {$url}: {$error}", 0);
-            return false;
+            // URL ohne Query, damit keine Sitzungsdaten im Debug landen
+            $this->SendDebug('HTTP Error', "HTTP {$code} bei " . strtok($url, '?') . ': ' . curl_error($ch), 0);
         }
-        return $response;
+        return ['code' => $response === false ? 0 : $code, 'body' => (string) $response, 'location' => $location];
     }
 
     // ========================================================

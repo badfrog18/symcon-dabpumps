@@ -13,7 +13,7 @@ Liest Betriebsdaten einer DAB E.SyBox (Mini 3 / Mini / 2.0 / etc.) über die DAB
 
 ## 1. Funktionsumfang
 
-* Zyklischer Abruf der Pumpendaten über die kostenlose DAB Live Cloud
+* Zyklischer Abruf der Pumpendaten über die DAB Cloud (H2D-App)
 * Automatische Anlage von Variablen für Druck, Durchfluss, Leistung, Strom, Drehzahl, Spannung, Temperatur, Energie- und Durchflusszähler sowie Laufzeiten
 * Optionale erweiterte Variablen (Konfigurationsparameter, Fehlerspeicher, Power Shower, Sleep Mode)
 * Online-Erkennung anhand des letzten Cloud-Zeitstempels
@@ -23,7 +23,7 @@ Liest Betriebsdaten einer DAB E.SyBox (Mini 3 / Mini / 2.0 / etc.) über die DAB
 
 * IP-Symcon ab Version 7.0
 * Eine DAB E.SyBox, die per WLAN mit der DAB Cloud verbunden ist
-* Ein DAB Live Account mit **E-Mail + Passwort** (kein Google-Login)
+* Ein DAB-Konto (H2D-App oder DAB Live) mit **E-Mail + Passwort** (kein Google-Login)
 
 > **Hinweis zum Account:** Die API unterstützt nur Login mit E-Mail und Passwort. Wer sich in der App via Google angemeldet hat, legt am besten einen separaten Account an und teilt die Installation darüber. Das vermeidet außerdem, dass das Modul die App-Session beendet.
 
@@ -41,8 +41,8 @@ __Konfigurationsseite__:
 
 Name           | Beschreibung
 -------------- | ------------------------------------------------------------------
-E-Mail         | E-Mail-Adresse des DAB Live Accounts
-Passwort       | Passwort des DAB Live Accounts
+E-Mail         | E-Mail-Adresse des DAB-Kontos
+Passwort       | Passwort des DAB-Kontos
 Installations-ID | (optional) Feste Installation, sonst wird die erste verwendet
 Geräte-Seriennummer | (optional) Festes Gerät, sonst wird das erste verwendet
 Abrufintervall | Intervall in Sekunden (0 = aus)

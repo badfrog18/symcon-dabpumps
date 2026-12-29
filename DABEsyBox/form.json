@@ -2,11 +2,11 @@
     "elements": [
         {
             "type": "ExpansionPanel",
-            "caption": "DAB Live Account",
+            "caption": "DAB Account",
             "items": [
                 {
                     "type": "Label",
-                    "caption": "Use a DAB Live account with email + password (NOT Google login). Tip: create a separate account and share the installation with it."
+                    "caption": "Use your DAB account (H2D app or DAB Live) with email + password (NOT Google login). Tip: create a separate account and share the installation with it."
                 },
                 {
                     "type": "ValidationTextBox",
@@ -102,6 +102,11 @@
             "code": 203,
             "icon": "error",
             "caption": "Failed to fetch device status"
+        },
+        {
+            "code": 204,
+            "icon": "error",
+            "caption": "DAB login service unreachable or changed"
         }
     ]
 }

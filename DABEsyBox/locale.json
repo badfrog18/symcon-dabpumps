@@ -1,8 +1,6 @@
 {
     "translations": {
         "de": {
-            "DAB Live Account": "DAB Live Account",
-            "Use a DAB Live account with email + password (NOT Google login). Tip: create a separate account and share the installation with it.": "Verwende einen DAB Live Account mit E-Mail + Passwort (NICHT Google-Login). Tipp: Lege einen separaten Account an und teile die Installation mit ihm.",
             "Email": "E-Mail",
             "Password": "Passwort",
             "Device Selection (optional)": "Geräteauswahl (optional)",
@@ -31,7 +29,6 @@
             "Login successful!": "Login erfolgreich!",
             "Found installations:": "Gefundene Installationen:",
             "Unnamed": "Unbenannt",
-
             "Online": "Online",
             "Last Update": "Letztes Update",
             "Current Pressure": "Aktueller Druck",
@@ -78,7 +75,14 @@
             "Sleep Mode Active": "Sleep Mode aktiv",
             "Sleep Mode Pressure": "Sleep Mode Druck",
             "WiFi Signal": "WLAN Signalstärke",
-            "CPU Load": "CPU Auslastung"
+            "CPU Load": "CPU Auslastung",
+            "Use your DAB account (H2D app or DAB Live) with email + password (NOT Google login). Tip: create a separate account and share the installation with it.": "DAB-Konto (H2D-App oder DAB Live) mit E-Mail + Passwort verwenden (KEIN Google-Login). Tipp: eigenes Konto anlegen und die Installation damit teilen.",
+            "DAB Account": "DAB-Konto",
+            "DAB login service unreachable or changed": "DAB-Login-Dienst nicht erreichbar oder geändert",
+            "DAB login service not reachable": "DAB-Login-Dienst nicht erreichbar",
+            "DAB login page has changed - module update required": "DAB-Login-Seite wurde geändert - Modul-Update nötig",
+            "DAB requires an action - please log in once in the H2D app": "DAB verlangt eine Aktion - bitte einmal in der H2D-App anmelden",
+            "Login paused after failed attempt": "Login nach Fehlversuch pausiert"
         }
     }
 }

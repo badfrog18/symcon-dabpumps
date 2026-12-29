@@ -2,6 +2,19 @@
 
 Alle nennenswerten Änderungen an diesem Projekt werden hier dokumentiert.
 
+## [1.6] - 2026-12-29
+
+### Behoben
+- Login auf das neue DAB-SSO umgestellt (der bisherige Login-Endpunkt liefert HTTP 404)
+- Datenabruf und Schreiben über die Schnittstelle der H2D-App
+- "Online" geht auf Aus, wenn länger als 5 Minuten keine Daten abgerufen werden konnten
+
+### Geändert
+- Sitzung wird per Refresh-Token erneuert statt mit neuem Passwort-Login
+- Nach abgelehntem Login 10 bis 30 Minuten Wartezeit, um Kontosperren zu vermeiden
+- Neuer Status 204, wenn der DAB-Login nicht erreichbar ist oder sich geändert hat
+- Schreiben wird abgebrochen, wenn die Geräte-Metadaten fehlen
+
 ## [1.5] - 2026-06-02
 
 ### Geaendert

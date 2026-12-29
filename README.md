@@ -1,7 +1,7 @@
 # DAB Pumps
 
 [![IP-Symcon ist da](https://img.shields.io/badge/IP--Symcon-7.0-blue.svg)](https://www.symcon.de)
-[![Modul-Version](https://img.shields.io/badge/Modul--Version-1.0-green.svg)]()
+[![Modul-Version](https://img.shields.io/badge/Modul--Version-1.6-green.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Diese Bibliothek bindet Pumpen von DAB Pumps über die DAB Live Cloud in IP-Symcon ein.
@@ -15,7 +15,7 @@ Die folgenden Module beinhaltet diese Bibliothek:
 
 - IP-Symcon ab Version 7.0
 - DAB E.SyBox mit aktiver WLAN-/Cloud-Verbindung
-- DAB Live Account (E-Mail + Passwort)
+- DAB-Konto der H2D-App oder von DAB Live (E-Mail + Passwort)
 
 ## Installation
 
